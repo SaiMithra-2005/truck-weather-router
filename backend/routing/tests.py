@@ -138,3 +138,15 @@ class ViewTests(SimpleTestCase):
                 {"origin": "x", "destination": "y", "departure": DEP.isoformat(), "load_lbs": 1}),
                 content_type="application/json")
         self.assertEqual(resp.status_code, 502)
+
+
+class WeatherApiParsingTests(SimpleTestCase):
+    def test_snow_is_converted_and_not_double_counted_as_rain(self):
+        hour = lambda e, snow, precip: {"time_epoch": e, "wind_mph": 12, "snow_cm": snow, "precip_in": precip}  # noqa: E731
+        payload = {"forecast": {"forecastday": [{"hour": [hour(1_800_000_000, 5.08, 0.4), hour(1_800_003_600, 0, 0.3)]}]}}
+        with patch.object(providers, "_get_json", return_value=payload), patch.dict("os.environ", {"WEATHERAPI_KEY": "x"}):
+            s = providers._fetch_weatherapi((1.0, 2.0))
+        self.assertEqual(s.snow[0], 2.0)   # 5.08 cm = 2.0 in/hr
+        self.assertEqual(s.rain[0], 0.0)   # snowing: not counted as rain
+        self.assertEqual(s.rain[1], 0.3)
+        self.assertEqual(s.wind, [12, 12])

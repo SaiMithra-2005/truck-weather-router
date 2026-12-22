@@ -34,6 +34,9 @@ _origins = [o for o in os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if 
 CORS_ALLOWED_ORIGINS = _origins
 CORS_ALLOW_ALL_ORIGINS = not _origins
 
+# OpenStreetMap tile servers reject requests that arrive without a Referer.
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"

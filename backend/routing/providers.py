@@ -12,7 +12,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 from django.core.cache import cache
@@ -22,6 +22,7 @@ from .geo import cumulative, haversine, point_at
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OSRM_URL = os.environ.get("OSRM_URL", "https://router.project-osrm.org")
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+WEATHERAPI_URL = "https://api.weatherapi.com/v1/forecast.json"  # optional fallback (needs WEATHERAPI_KEY)
 HEADERS = {"User-Agent": "weather-aware-truck-routing/1.0 (take-home assessment)"}
 TIMEOUT = 30
 WEATHER_CHUNK = 50  # locations per Open-Meteo request
@@ -37,7 +38,7 @@ def _get_json(url, **params):
         resp = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
         data = resp.json()
     except (requests.RequestException, ValueError) as exc:
-        raise ProviderError(f"Could not reach {url.split('/')[2]}: {exc}") from exc
+        raise ProviderError(f"Could not reach {url.split('/')[2]} ({type(exc).__name__}).") from exc
     if resp.status_code >= 400:
         reason = data.get("reason") or data.get("message") if isinstance(data, dict) else None
         raise ProviderError(f"{url.split('/')[2]} returned {resp.status_code}: {reason or 'error'}")
@@ -143,7 +144,7 @@ class WeatherSeries:
 
 
 def weather_key(lat: float, lon: float):
-    return (round(lat, 2), round(lon, 2))  # ~0.7 mi; finer than the weather model grid
+    return (round(lat, 1), round(lon, 1))  # ~7 mi grid: close to the weather models' own resolution
 
 
 def _fetch_chunk(keys, start_date: date, end_date: date):
@@ -171,18 +172,71 @@ def _fetch_chunk(keys, start_date: date, end_date: date):
     return out
 
 
-def fetch_weather(points, start_date: date, end_date: date) -> dict:
-    """Hourly weather for every (lat, lon) in `points`, batched, de-duplicated and cached."""
-    keys = list(dict.fromkeys(weather_key(*p) for p in points))
-    result, missing = {}, []
+def _cached(keys, tag):
+    out = {}
     for k in keys:
-        hit = cache.get(f"wx:{k[0]}:{k[1]}:{start_date}:{end_date}")
-        (result.__setitem__(k, hit) if hit else missing.append(k))
+        hit = cache.get(f"wx:{tag}:{k[0]}:{k[1]}")
+        if hit:
+            out[k] = hit
+    return out
+
+
+def _open_meteo_all(keys, start_date, end_date):
+    tag = f"om:{start_date}:{end_date}"
+    out = _cached(keys, tag)
+    missing = [k for k in keys if k not in out]
     chunks = [missing[i : i + WEATHER_CHUNK] for i in range(0, len(missing), WEATHER_CHUNK)]
     with ThreadPoolExecutor(max_workers=4) as pool:
         fetched = list(pool.map(lambda c: _fetch_chunk(c, start_date, end_date), chunks))
     for chunk, series in zip(chunks, fetched):
         for k, s in zip(chunk, series):
-            result[k] = s
-            cache.set(f"wx:{k[0]}:{k[1]}:{start_date}:{end_date}", s, WEATHER_TTL)
-    return result
+            out[k] = s
+            cache.set(f"wx:{tag}:{k[0]}:{k[1]}", s, WEATHER_TTL)
+    return out
+
+
+def _fetch_weatherapi(key):
+    """One location from WeatherAPI.com (3 days of hourly data on the free plan)."""
+    data = _get_json(WEATHERAPI_URL, key=os.environ["WEATHERAPI_KEY"], q=f"{key[0]},{key[1]}",
+                     days=3, aqi="no", alerts="no")
+    hours = [h for day in data["forecast"]["forecastday"] for h in day["hour"]]
+    start = datetime.fromtimestamp(hours[0]["time_epoch"], tz=timezone.utc)
+    snow = [(h.get("snow_cm") or 0) / 2.54 for h in hours]  # cm -> inches
+    # precip_in is total precipitation; while it is snowing treat it as snow, not rain.
+    rain = [0.0 if sn > 0 else (h.get("precip_in") or 0) for h, sn in zip(hours, snow)]
+    wind = [h.get("wind_mph") or 0 for h in hours]
+    return WeatherSeries(start, wind, rain, snow)
+
+
+def _weatherapi_all(keys, start_date):
+    today = datetime.now(timezone.utc).date()
+    if start_date > today + timedelta(days=2):
+        raise ProviderError("The backup weather service only covers the next 3 days. Choose an earlier departure.")
+    tag = f"wa:{today}"
+    out = _cached(keys, tag)
+    missing = [k for k in keys if k not in out]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fetched = list(pool.map(_fetch_weatherapi, missing))
+    for k, s in zip(missing, fetched):
+        out[k] = s
+        cache.set(f"wx:{tag}:{k[0]}:{k[1]}", s, WEATHER_TTL)
+    return out
+
+
+def fetch_weather(points, start_date: date, end_date: date) -> dict:
+    """Hourly weather for every (lat, lon), batched, de-duplicated and cached.
+
+    Open-Meteo is the default. Its free tier is limited per IP address, which shared
+    hosting can exhaust, so if WEATHERAPI_KEY is set it is used as a fallback
+    (or as the only source when WEATHER_PROVIDER=weatherapi).
+    """
+    keys = list(dict.fromkeys(weather_key(*p) for p in points))
+    has_backup = bool(os.environ.get("WEATHERAPI_KEY"))
+    if has_backup and os.environ.get("WEATHER_PROVIDER") == "weatherapi":
+        return _weatherapi_all(keys, start_date)
+    try:
+        return _open_meteo_all(keys, start_date, end_date)
+    except ProviderError:
+        if not has_backup:
+            raise
+        return _weatherapi_all(keys, start_date)
