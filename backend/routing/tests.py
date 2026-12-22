@@ -150,3 +150,17 @@ class WeatherApiParsingTests(SimpleTestCase):
         self.assertEqual(s.rain[0], 0.0)   # snowing: not counted as rain
         self.assertEqual(s.rain[1], 0.3)
         self.assertEqual(s.wind, [12, 12])
+
+
+class GeocodeFallbackTests(SimpleTestCase):
+    def test_falls_back_when_first_service_returns_html(self):
+        def fake(url, **params):
+            if "nominatim" in url:
+                raise providers.ProviderError("nominatim sent an unreadable reply")
+            return {"features": [{"geometry": {"coordinates": [-87.63, 41.88]}}]}
+        with patch.object(providers, "_get_json", side_effect=fake):
+            place = providers.geocode("Chicago fallback test")
+        self.assertEqual((place["lat"], place["lon"]), (41.88, -87.63))
+
+    def test_lat_lon_needs_no_service(self):
+        self.assertEqual(providers.geocode("41.8781,-87.6298")["lat"], 41.8781)

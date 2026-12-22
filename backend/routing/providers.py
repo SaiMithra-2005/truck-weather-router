@@ -34,14 +34,20 @@ class ProviderError(Exception):
 
 
 def _get_json(url, **params):
+    host = url.split("/")[2]
     try:
         resp = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+    except requests.RequestException as exc:
+        raise ProviderError(f"Could not reach {host} ({type(exc).__name__}).") from exc
+    try:
         data = resp.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise ProviderError(f"Could not reach {url.split('/')[2]} ({type(exc).__name__}).") from exc
+    except ValueError:
+        data = None
     if resp.status_code >= 400:
-        reason = data.get("reason") or data.get("message") if isinstance(data, dict) else None
-        raise ProviderError(f"{url.split('/')[2]} returned {resp.status_code}: {reason or 'error'}")
+        reason = (data.get("reason") or data.get("message")) if isinstance(data, dict) else None
+        raise ProviderError(f"{host} returned {resp.status_code}: {reason or 'error'}")
+    if data is None:
+        raise ProviderError(f"{host} sent an unreadable reply (it may be blocking this server).")
     return data
 
 
@@ -49,7 +55,31 @@ def _get_json(url, **params):
 _LATLON = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 
 
+PHOTON_URL = "https://photon.komoot.io/api/"
+OPEN_METEO_GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
+
+
+def _nominatim(q):
+    data = _get_json(NOMINATIM_URL, q=q, format="jsonv2", limit=1)
+    return (float(data[0]["lat"]), float(data[0]["lon"])) if data else None
+
+
+def _photon(q):
+    feats = _get_json(PHOTON_URL, q=q, limit=1).get("features") or []
+    if not feats:
+        return None
+    lon, lat = feats[0]["geometry"]["coordinates"]
+    return float(lat), float(lon)
+
+
+def _open_meteo_geo(q):
+    # This service searches by place name only, so "Chicago, IL" becomes "Chicago".
+    res = _get_json(OPEN_METEO_GEO_URL, name=q.split(",")[0].strip(), count=1).get("results") or []
+    return (float(res[0]["latitude"]), float(res[0]["longitude"])) if res else None
+
+
 def geocode(query: str) -> dict:
+    """Place name -> coordinates. Tries three free services in turn; accepts "lat,lon" directly."""
     query = query.strip()
     m = _LATLON.match(query)
     if m:
@@ -58,12 +88,20 @@ def geocode(query: str) -> dict:
     hit = cache.get(key)
     if hit:
         return hit
-    data = _get_json(NOMINATIM_URL, q=query, format="jsonv2", limit=1)
-    if not data:
-        raise ProviderError(f'Could not find a location for "{query}".')
-    place = {"label": query, "lat": float(data[0]["lat"]), "lon": float(data[0]["lon"])}
-    cache.set(key, place, 24 * 3600)
-    return place
+    last_error = None
+    for lookup in (_nominatim, _photon, _open_meteo_geo):
+        try:
+            found = lookup(query)
+        except (ProviderError, KeyError, IndexError, ValueError) as exc:
+            last_error = exc
+            continue
+        if found:
+            place = {"label": query, "lat": found[0], "lon": found[1]}
+            cache.set(key, place, 24 * 3600)
+            return place
+    if last_error:
+        raise ProviderError(f'Could not look up "{query}" right now ({last_error}). Try "lat,lon" instead.')
+    raise ProviderError(f'Could not find a location for "{query}".')
 
 
 # ------------------------------------------------------------------ routing
